@@ -1,6 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let state = null, token = '', pollTimer, toastTimer, busy = new Set(), lastNodeHTML = '';
+let chartRange = 1800, chartHover = null, chartGeometry = null;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const number = value => finite(value) ? (value < 100 ? value.toFixed(1) : Math.round(value).toLocaleString('zh-CN')) : '—';
@@ -31,23 +32,30 @@ function status(id, text, color) { $(id).textContent = text; $(id).className = '
 function setInput(id, value) { if (document.activeElement !== $(id) && !busy.has('settings')) $(id).value = value; }
 function banner(message) { $('banner').hidden = !message; $('banner').textContent = message || ''; }
 function fresh(node) { return node?.checked_at && Date.now()/1000 - node.checked_at < 180 && node.url === state.settings.probe_url; }
+function modeProblem(s) {
+  if (s.mode === 'direct') return 'Clash 当前为直连模式，节点切换不会改变流量出口。请在 Clash 中选择规则或全局模式。';
+  if (s.mode === 'global' && s.settings.group !== 'GLOBAL') return '当前为全局模式，请选择 GLOBAL 节点组来切换实际出口。';
+  if (s.mode === 'rule' && s.settings.group === 'GLOBAL') return '当前为规则模式，GLOBAL 不是规则流量的出口。请在下方选择实际使用的节点组。';
+  return '';
+}
 function renderButtons() {
   const connected = !!state?.connected;
   const scanning = !!state?.scan.running;
-  $('scan').disabled = !connected || scanning || busy.has('scan');
+  const routeReady = connected && !modeProblem(state);
+  $('scan').disabled = !routeReady || scanning || busy.has('scan');
   $('scan').textContent = scanning ? `◎ 测速中 ${state.scan.done}/${state.scan.total}` : '◎ 测全部节点';
-  $('fastest').disabled = !connected || busy.has('switch') || !state?.nodes.some(n => finite(n.delay) && fresh(n));
+  $('fastest').disabled = !routeReady || busy.has('switch') || !state?.nodes.some(n => finite(n.delay) && fresh(n));
   $('fastest').textContent = busy.has('switch') ? '正在复测与切换…' : '↗ 切换到最快节点';
   $('auto').disabled = !connected || busy.has('settings');
   $('group').disabled = scanning || busy.has('settings');
   $('probe-url').disabled = scanning || busy.has('settings');
-  document.querySelectorAll('.node-button').forEach(b => b.disabled = busy.has('switch') || !connected || b.dataset.node === state?.active);
+  document.querySelectorAll('.node-button').forEach(b => b.disabled = busy.has('switch') || !routeReady || b.dataset.node === state?.active);
 }
 function render() {
   if (!state) return;
   const s = state, net = s.network, direct = net.direct || [], gateway = net.gateway || {};
   const base = direct[0];
-  renderQuality('base-quality',s.quality?.direct); renderQuality('vpn-quality',s.quality?.vpn); renderWifi();
+  renderQuality('base-quality',s.quality?.direct); renderWifi();
   const active = s.nodes.find(n => n.name === s.active);
   const stale = s.last_sample && Date.now()/1000 - s.last_sample > 75;
   $('network-name').textContent = s.identity?.label || '未识别当前网络';
@@ -56,10 +64,9 @@ function render() {
   $('connection').textContent = s.connected ? 'Clash 已连接' : 'Clash 未连接';
   $('connection').className = 'pill ' + (s.connected ? 'good' : 'bad');
   document.body.classList.toggle('offline', !!stale);
-  const modeProblem = s.mode === 'direct' ? 'Clash 当前为直连模式，节点切换不会改变流量出口。请在 Clash 中选择规则或全局模式。'
-    : s.mode === 'global' && s.settings.group !== 'GLOBAL' ? '当前为全局模式，请选择 GLOBAL 节点组来切换实际出口。'
-    : s.mode === 'rule' && s.settings.group === 'GLOBAL' ? '当前为规则模式，请选择实际使用的节点组。' : '';
-  banner(s.error || net.error || modeProblem || (stale ? '检测记录尚未更新，显示的是上一次结果。' : ''));
+  const routeProblem = modeProblem(s);
+  if (routeProblem) $('vpn-quality').innerHTML = ''; else renderQuality('vpn-quality',s.quality?.vpn);
+  banner(s.error || net.error || routeProblem || (stale ? '检测记录尚未更新，显示的是上一次结果。' : ''));
   const baseOK = finite(base?.delay);
   $('base-delay').textContent = number(base?.delay);
   $('base-detail').textContent = baseOK ? `国内直连 · ${base.target} · TCP 握手` : s.last_sample ? '国内检测目标未响应，请查看直连检测详情' : '正在检测物理网卡上的直连连接';
@@ -68,13 +75,14 @@ function render() {
   $('gateway-loss').textContent = finite(gateway.loss) ? `${gateway.loss}%` : '—';
   $('interface').textContent = net.interface || '—';
   $('direct-details').innerHTML = direct.map(d => `<div>${esc(d.target)} · ${finite(d.delay) ? number(d.delay)+' ms' : '未响应'} · 失败 ${d.failures}/${d.samples}<br>${esc(d.interface)} · ${esc(d.source || '暂无源地址')} · 已绑定物理网卡</div>`).join('');
-  $('vpn-delay').textContent = number(active?.delay);
-  $('active-node').textContent = s.active || (s.connected ? '请选择节点组' : '等待 Clash 启动');
-  $('active-node').title = s.active || '';
+  $('vpn-delay').textContent = routeProblem ? '—' : number(active?.delay);
+  $('active-node').textContent = routeProblem ? '当前未选中有效的出口节点组' : s.active || (s.connected ? '请选择节点组' : '等待 Clash 启动');
+  $('active-node').title = routeProblem ? '' : s.active || '';
   $('active-group').textContent = s.settings.group || '—';
-  $('vpn-time').textContent = relative(active?.checked_at);
+  $('vpn-time').textContent = routeProblem ? '—' : relative(active?.checked_at);
+  $('vpn-route-note').textContent = s.mode === 'rule' ? '规则模式会按网站使用不同节点组；这里显示所选节点组的出口。' : s.mode === 'global' ? '全局模式使用 GLOBAL 节点组作为出口。' : '';
   const vpnFresh = fresh(active);
-  status('vpn-status', active?.checked_at ? !vpnFresh ? '结果已过期' : !finite(active.delay) ? '探测超时' : s.quality?.vpn.score === null ? '学习中' : s.quality?.vpn.score < s.settings.vpn_score_threshold ? '评分偏低' : '连接可用' : '等待检测', active?.checked_at ? !vpnFresh ? '' : !finite(active.delay) ? 'bad' : active.delay > s.settings.threshold ? 'warn' : 'good' : '');
+  status('vpn-status', routeProblem ? '请选择节点组' : active?.checked_at ? !vpnFresh ? '结果已过期' : !finite(active.delay) ? '探测超时' : s.quality?.vpn.score === null ? '学习中' : s.quality?.vpn.score < s.settings.vpn_score_threshold ? '评分偏低' : '连接可用' : '等待检测', routeProblem ? 'warn' : active?.checked_at ? !vpnFresh ? '' : !finite(active.delay) ? 'bad' : active.delay > s.settings.threshold ? 'warn' : 'good' : '');
   if (!busy.has('settings')) $('auto').checked = s.settings.auto;
   $('auto-title').textContent = s.settings.auto ? '慢了，就换一条路。' : '把选择交给自己';
   $('auto-description').textContent = s.settings.auto ? `当前节点评分连续两轮低于 ${s.settings.vpn_score_threshold} 分时，寻找更好的节点；切换至少间隔 ${s.settings.cooldown} 秒。` : '按成功率、均值、波动与 P95 综合评分。低于你设定的分数时寻找更好的节点。';
@@ -90,10 +98,9 @@ function render() {
   $('progress').value = s.scan.done; $('progress').max = s.scan.total || 1;
   $('scan-description').textContent = s.scan.running ? '测速结果陆续更新；保持当前出口，完成后可选择更快节点。' : '统一检测地址，按实际延迟从低到高排序。';
   $('last-update').textContent = s.last_sample ? '最近更新 ' + clock(s.last_sample) : '等待首轮检测';
-  $('history-note').textContent = s.history.length ? `当前网络最近 ${s.history.length} 次真实检测 · 缺失数据保留空白` : '正在积累真实检测记录';
-  $('chart-empty').hidden = s.history.some(p => finite(p.direct) || finite(p.gateway) || finite(p.vpn));
+
   $('events').innerHTML = s.events.length ? s.events.map(e => `<div class="event ${e.kind === 'switch' ? 'switch-event' : ''}"><span class="event-time">${clock(e.ts)}</span><span class="event-message">${esc(e.message)}</span></div>`).join('') : '<p class="empty-text">还没有活动记录。</p>';
-  renderStatistics('base-stats', s.statistics?.direct); renderStatistics('vpn-stats', s.statistics?.vpn);
+  renderStatistics('base-stats', s.statistics?.direct); renderStatistics('vpn-stats', routeProblem ? null : s.statistics?.vpn);
   renderNodes(); renderButtons(); drawChart();
 }
 function renderQuality(id,q) {
@@ -145,34 +152,73 @@ function renderNodes() {
   }).join('') || `<div class="empty-state">${query ? '没有匹配的节点。' : state.connected ? '此节点组没有可直接选择的节点，请更换节点组。' : '等待 Clash 连接后读取节点。'}</div>`;
   if (html !== lastNodeHTML) { $('node-list').innerHTML = html; lastNodeHTML = html; }
 }
+function chartPoints() {
+  const history = state?.history || [], now = Date.now() / 1000;
+  return chartRange === 'all' ? history : history.filter(p => p.ts >= now - chartRange && p.ts <= now + 5);
+}
+function chartTime(ts, showDate) {
+  const options = showDate ? {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false} : {hour:'2-digit', minute:'2-digit', hour12:false};
+  return new Date(ts * 1000).toLocaleString('zh-CN', options);
+}
 function drawChart() {
   const canvas = $('chart'), ctx = canvas.getContext('2d'), box = canvas.getBoundingClientRect();
-  if (!box.width) return;
+  if (!box.width || !state) return;
   const dpr = window.devicePixelRatio || 1;
   canvas.width = Math.round(box.width*dpr); canvas.height = Math.round(box.height*dpr); ctx.scale(dpr,dpr);
-  const w=box.width, h=box.height, left=40, right=12, top=10, bottom=25;
-  const pts = state?.history || [], plotW=w-left-right, plotH=h-top-bottom;
-  const max = Math.max(100, ...pts.flatMap(p => [p.direct,p.vpn,p.gateway].filter(finite)));
-  const ceiling = Math.ceil(max/100)*100;
-  ctx.font='9px -apple-system, sans-serif'; ctx.fillStyle='#a8b09e'; ctx.textBaseline='middle';
-  for(let i=0;i<=3;i++) {
-    const y=top+plotH*i/3; ctx.strokeStyle='#eef1e8'; ctx.setLineDash([3,4]); ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(w-right,y);ctx.stroke();
-    ctx.fillText(Math.round(ceiling*(1-i/3))+'',2,y);
+  const w=box.width, h=box.height, left=48, right=14, top=14, bottom=30;
+  const pts=chartPoints(), plotW=w-left-right, plotH=h-top-bottom, now=Date.now()/1000;
+  const hasValues = pts.some(p => [p.direct,p.vpn,p.gateway].some(finite));
+  $('chart-empty').hidden = hasValues;
+  $('history-note').textContent = `当前网络 · 显示 ${pts.length} 条 · 已加载 ${state.history.length} 条（最多 240 条）`;
+  const maximum=Math.max(100,...pts.flatMap(p=>[p.direct,p.vpn,p.gateway].filter(finite)));
+  const ceiling=Math.ceil(maximum/100)*100;
+  ctx.font='11px -apple-system, sans-serif';ctx.fillStyle='#7f8c7b';ctx.textBaseline='middle';ctx.textAlign='right';
+  for(let i=0;i<=4;i++) {
+    const y=top+plotH*i/4;ctx.strokeStyle='#e7ede5';ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(w-right,y);ctx.stroke();
+    ctx.fillText(String(Math.round(ceiling*(1-i/4))),left-8,y);
   }
   ctx.setLineDash([]);
-  if (!pts.length) return;
-  const first=pts[0].ts, last=pts[pts.length-1].ts;
-  const x = ts => left + (last === first ? .5 : (ts-first)/(last-first))*plotW;
-  const y = ms => top+plotH*(1-ms/ceiling);
-  for(const [key,color] of [['gateway','#bbc6b0'],['direct','#709d77'],['vpn','#a997d4']]) {
-    ctx.strokeStyle=color;ctx.lineWidth=1.8;ctx.lineJoin='round';ctx.lineCap='round';ctx.beginPath();let connected=false;
-    for(const p of pts) { if(!finite(p[key])){connected=false;continue;} if(connected)ctx.lineTo(x(p.ts),y(p[key]));else ctx.moveTo(x(p.ts),y(p[key]));connected=true; }
+  let first,last;
+  if(chartRange==='all' && pts.length) { first=pts[0].ts; last=pts[pts.length-1].ts; if(first===last){first-=30;last+=30;} }
+  else { last=now; first=now-(chartRange==='all'?1800:chartRange); }
+  const x=ts=>left+(ts-first)/(last-first)*plotW, y=ms=>top+plotH*(1-ms/ceiling);
+  const gapLimit=Math.max(120,(state.settings?.interval || 15)*4+40);
+  for(const [key,color] of [['gateway','#a6b29e'],['direct','#518f65'],['vpn','#9b80d0']]) {
+    ctx.strokeStyle=color;ctx.lineWidth=1.9;ctx.lineJoin='round';ctx.lineCap='round';ctx.beginPath();let prev=null;
+    for(const point of pts) {
+      if(!finite(point[key])){prev=null;continue;}
+      if(prev && point.ts-prev.ts<=gapLimit)ctx.lineTo(x(point.ts),y(point[key]));else ctx.moveTo(x(point.ts),y(point[key]));
+      prev=point;
+    }
     ctx.stroke();ctx.fillStyle=color;
-    for(const p of pts)if(finite(p[key])){ctx.beginPath();ctx.arc(x(p.ts),y(p[key]),pts.length<15?2.7:1.4,0,Math.PI*2);ctx.fill();}
+    for(const point of pts)if(finite(point[key])){ctx.beginPath();ctx.arc(x(point.ts),y(point[key]),pts.length<30?2.6:1.6,0,Math.PI*2);ctx.fill();}
   }
-  ctx.fillStyle='#a8b09e';ctx.textAlign='left';ctx.fillText(clock(first).slice(0,5),left,h-6);
-  ctx.textAlign='right';ctx.fillText(clock(last).slice(0,5),w-right,h-6);ctx.textAlign='left';
+  const showDate=last-first>86400 || new Date(first*1000).toDateString()!==new Date(last*1000).toDateString();
+  ctx.fillStyle='#7f8c7b';ctx.textBaseline='alphabetic';
+  const labels=box.width<500?2:4;
+  for(let i=0;i<=labels;i++) {
+    const t=first+(last-first)*i/labels;
+    ctx.textAlign=i===0?'left':i===labels?'right':'center';
+    ctx.fillText(chartTime(t,showDate),left+plotW*i/labels,h-7);
+  }
+  chartGeometry={pts,left,right,top,plotW,plotH,first,last,x,y,box,gapLimit};
+  if(chartHover!==null) showChartTooltip(chartHover); else $('chart-tooltip').hidden=true;
 }
+function showChartTooltip(clientX) {
+  const g=chartGeometry, tooltip=$('chart-tooltip');
+  if(!g || !g.pts.length){tooltip.hidden=true;return;}
+  const localX=clientX-$('chart').getBoundingClientRect().left;
+  let nearest=null, distance=Infinity;
+  for(const p of g.pts){const d=Math.abs(g.x(p.ts)-localX);if(d<distance){distance=d;nearest=p;}}
+  if(!nearest || localX<g.left-8 || localX>g.box.width-g.right+8 || distance>30){tooltip.hidden=true;return;}
+  const value=v=>finite(v)?number(v)+' ms':'未取得数据';
+  tooltip.innerHTML=`<strong>${esc(new Date(nearest.ts*1000).toLocaleString('zh-CN',{hour12:false}))}</strong><div><i class="dot mint-bg"></i>基础网络 <b>${value(nearest.direct)}</b></div><div><i class="dot lavender-bg"></i>VPN 节点 <b>${value(nearest.vpn)}</b></div><div><i class="dot gray-bg"></i>路由器 <b>${value(nearest.gateway)}</b></div>${nearest.node?`<small>${esc(nearest.node)}</small>`:''}`;
+  tooltip.hidden=false;
+  const marker=g.x(nearest.ts);
+  tooltip.style.left=Math.max(0,Math.min(g.box.width-tooltip.offsetWidth,marker+12))+'px';
+  tooltip.style.top='12px';
+}
+
 async function refresh() {
   try {
     const response = await fetch('/api/state', {cache:'no-store'});
@@ -200,5 +246,12 @@ $('wifi-settings-form').addEventListener('submit',e=>{e.preventDefault();action(
 $('wifi-profiles').addEventListener('click',e=>{const b=e.target.closest('[data-wifi]');if(b&&!b.disabled)action('wifi','/api/wifi/switch',{ssid:b.dataset.wifi});});
 $('wifi-profiles').addEventListener('change',e=>{const b=e.target.closest('[data-trust]');if(b)action('wifi','/api/wifi/trust',{ssid:b.dataset.trust,trusted:b.checked});});
 $('network-form').addEventListener('submit', e => { e.preventDefault(); action('network','/api/network-name',{label:$('network-label').value}); });
+document.querySelectorAll('[data-range]').forEach(button=>button.addEventListener('click',()=>{
+  chartRange=button.dataset.range==='all'?'all':Number(button.dataset.range);chartHover=null;
+  document.querySelectorAll('[data-range]').forEach(b=>{const active=b===button;b.classList.toggle('selected',active);b.setAttribute('aria-pressed',String(active));});
+  drawChart();
+}));
+$('chart').addEventListener('pointermove',e=>{chartHover=e.clientX;showChartTooltip(chartHover);});
+$('chart').addEventListener('pointerleave',()=>{chartHover=null;$('chart-tooltip').hidden=true;});
 new ResizeObserver(drawChart).observe($('chart'));
 poll();

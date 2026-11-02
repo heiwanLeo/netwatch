@@ -424,6 +424,8 @@ class Monitor:
                     self.nodes = {}
                     self.generation += 1
                     self.bad_count = 0
+                    if cfg["group"] != self.cfg["group"]:
+                        self.active = None
                 if cfg["auto"] != self.cfg["auto"]:
                     self.bad_count = 0
                 if cfg["wifi_auto"] and self.wifi and not self.wifi.view()["authorized"]:

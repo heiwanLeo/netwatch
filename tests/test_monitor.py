@@ -100,6 +100,13 @@ class MonitorTest(unittest.TestCase):
         with self.assertRaises(UserError): self.monitor.update_settings({'auto':'true'})
     def test_unknown_group_rejected(self):
         with self.assertRaises(UserError): self.monitor.update_settings({'group':'unknown'})
+    def test_group_change_does_not_show_previous_groups_active_node(self):
+        self.clash.data['RULE'] = {'type':'Selector', 'now':'fast', 'all':['slow','fast']}
+        self.monitor.sync()
+        self.monitor.update_settings({'group':'RULE'})
+        self.assertIsNone(self.monitor.active)
+        self.monitor.sync()
+        self.assertEqual(self.monitor.active, 'fast')
     def test_probe_change_during_scan_rejected(self):
         self.monitor.scan_state['running'] = True
         with self.assertRaises(UserError): self.monitor.update_settings({'probe_url':'https://www.gstatic.com/generate_204'})
