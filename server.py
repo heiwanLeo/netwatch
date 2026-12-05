@@ -441,6 +441,8 @@ class Monitor:
                         self.active = None
                 if cfg["auto"] != self.cfg["auto"]:
                     self.bad_count = 0
+                if change.get('wifi_auto') is True and not self.wifi:
+                    raise UserError('当前服务未启用 Wi-Fi 切换。')
                 if cfg["wifi_auto"] and self.wifi and not self.wifi.view()["authorized"]:
                     raise UserError("请先允许 Wi-Fi 读取权限，再开启自动切换 Wi-Fi。")
                 self.cfg = cfg
@@ -880,13 +882,15 @@ def main():
     parser = argparse.ArgumentParser(description="Netwatch 本机网络与 VPN 延迟监控")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
+    parser.add_argument("--disable-wifi", action="store_true", help="不启动 Wi-Fi 辅助程序")
     args = parser.parse_args()
     monitor = Monitor(Store(args.data_dir / "netwatch.sqlite3"))
-    monitor.wifi = WifiManager(monitor, ROOT, probe_current_wifi)
-    try:
-        monitor.wifi.controller.start()
-    except (OSError, WifiError, subprocess.SubprocessError):
-        pass
+    if not args.disable_wifi:
+        monitor.wifi = WifiManager(monitor, ROOT, probe_current_wifi)
+        try:
+            monitor.wifi.controller.start()
+        except (OSError, WifiError, subprocess.SubprocessError):
+            pass
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(monitor, args.port))
     server.daemon_threads = True
     threading.Thread(target=monitor.run, daemon=True).start()

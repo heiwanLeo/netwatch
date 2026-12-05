@@ -110,6 +110,10 @@ class MonitorTest(unittest.TestCase):
         self.monitor.groups = []
         self.monitor.update_settings({'auto': False})
         self.assertFalse(self.monitor.cfg['auto'])
+    def test_disabled_wifi_service_rejects_enabling_wifi_auto(self):
+        with self.assertRaises(UserError):
+            self.monitor.update_settings({'wifi_auto': True})
+        self.assertFalse(self.monitor.cfg['wifi_auto'])
     def test_automatic_switch_requires_current_ids_and_non_hong_kong_region(self):
         self.clash.data['slow']['id'] = 'slow-id'
         self.clash.data['fast']['id'] = 'fast-id'

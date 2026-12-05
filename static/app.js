@@ -46,7 +46,7 @@ function renderButtons() {
   $('scan').textContent = scanning ? `◎ 测速中 ${state.scan.done}/${state.scan.total}` : '◎ 测全部节点';
   $('fastest').disabled = !routeReady || busy.has('switch') || !state?.nodes.some(n => finite(n.delay) && fresh(n));
   $('fastest').textContent = busy.has('switch') ? '正在复测与切换…' : '↗ 切换到最快节点';
-  $('auto').disabled = busy.has('settings') || (!connected && !state?.settings.auto);
+  $('auto').disabled = busy.has('settings') || !state?.automatic || (!connected && !state?.settings.auto);
   $('group').disabled = scanning || busy.has('settings');
   $('probe-url').disabled = scanning || busy.has('settings');
   document.querySelectorAll('.node-button').forEach(b => b.disabled = busy.has('switch') || !routeReady || b.dataset.node === state?.active);
@@ -84,9 +84,9 @@ function render() {
   const vpnFresh = fresh(active);
   status('vpn-status', routeProblem ? '请选择节点组' : active?.checked_at ? !vpnFresh ? '结果已过期' : !finite(active.delay) ? '探测超时' : s.quality?.vpn.score === null ? '学习中' : s.quality?.vpn.score < s.settings.vpn_score_threshold ? '评分偏低' : '连接可用' : '等待检测', routeProblem ? 'warn' : active?.checked_at ? !vpnFresh ? '' : !finite(active.delay) ? 'bad' : active.delay > s.settings.threshold ? 'warn' : 'good' : '');
   if (!busy.has('settings')) $('auto').checked = s.settings.auto;
-  $('auto-title').textContent = s.settings.auto ? '自动选择已开启' : '把选择交给自己';
-  $('auto-description').textContent = `节点评分连续两轮低于 ${s.settings.vpn_score_threshold} 分时，检测同地区候选；香港和地区未知的节点不会自动选用。`;
-  $('auto-note').textContent = s.settings.auto ? (s.automatic?.message || '等待节点评分') : '地区检测会向外部服务发送节点出口 IP';
+  $('auto-title').textContent = !s.automatic ? '当前服务未启用自动选择' : s.settings.auto ? '自动选择已开启' : '把选择交给自己';
+  $('auto-description').textContent = s.automatic ? `节点评分连续两轮低于 ${s.settings.vpn_score_threshold} 分时，检测同地区候选；香港和地区未知的节点不会自动选用。` : '请打开已更新的自动择优服务。';
+  $('auto-note').textContent = !s.automatic ? '当前服务不支持此功能' : s.settings.auto ? (s.automatic.message || '等待节点评分') : '地区检测会向外部服务发送节点出口 IP';
   setInput('threshold', s.settings.vpn_score_threshold); setInput('interval', s.settings.interval); setInput('cooldown', s.settings.cooldown); setInput('probe-url', s.settings.probe_url);
   const options = s.groups.map(g => `<option value="${esc(g.name)}">${esc(g.name)} · ${g.count} 个节点</option>`).join('');
   if ($('group').innerHTML !== options && document.activeElement !== $('group')) $('group').innerHTML = options;
@@ -108,7 +108,14 @@ function renderQuality(id,q) {
   $(id).innerHTML=`<div class="quality-summary"><span>质量评分</span><strong class="${color}">${score===null?'学习中':score+' <small>/ 100</small>'}</strong><span>${q.samples} 次样本</span></div><details class="score-details"><summary>评分依据</summary><div class="score-parts">${q.parts.map(p=>`<div><span>${esc(p.name)} · ${p.weight}%</span><b>${p.score} 分</b></div>`).join('')}</div><p>越高越好，至少 ${q.minimum} 次探测后评分；这是本工具的质量指标。</p></details>`;
 }
 function renderWifi(){
-  const w=state.wifi;if(!w)return;
+  const w=state.wifi;
+  $('wifi-settings-form').querySelectorAll('input, button').forEach(element => element.disabled = !w);
+  if(!w){
+    $('wifi-authorize').disabled=true;$('wifi-scan').disabled=true;$('wifi-auto').disabled=true;
+    $('wifi-permission-note').textContent='当前服务未启用 Wi-Fi 切换。';
+    $('wifi-profiles').innerHTML='<p class="empty-text">Wi-Fi 切换未启用。</p>';
+    return;
+  }
   const authorized=w.authorized;
   $('wifi-authorize').textContent=authorized?'Wi-Fi 读取已允许':'允许 Wi-Fi 读取';
   $('wifi-authorize').disabled=authorized||w.busy||busy.has('wifi');
