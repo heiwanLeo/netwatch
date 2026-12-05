@@ -163,6 +163,25 @@ class MonitorTest(unittest.TestCase):
             while self.monitor.auto_running and time.time() < deadline:
                 time.sleep(0.01)
         self.assertEqual(self.clash.writes, [])
+
+    def test_scheduler_runs_complete_policy_before_switching(self):
+        self.monitor.sync(); self.measure()
+        self.monitor.cfg['auto'] = True
+        self.monitor.bad_count = 2
+        class VerifiedGeo:
+            def __init__(self, clash): self.cleanup_failed = False
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def inspect(self, name, runtime_id):
+                return {'region': 'JP', 'runtime_id': runtime_id, 'checked_at': time.time(),
+                        '_fingerprint': name.encode()}
+        with patch('automatic_vpn.GeoProbe', VerifiedGeo):
+            self.monitor.schedule_automatic()
+            deadline = time.time() + 2
+            while self.monitor.auto_running and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(self.clash.writes, ['fast'])
+        self.assertFalse(self.monitor.auto_running)
     def test_external_node_change_resets_failure_counter(self):
         self.monitor.bad_count = 4
         self.clash.data['GLOBAL']['now'] = 'fast'

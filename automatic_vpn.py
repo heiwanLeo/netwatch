@@ -6,7 +6,7 @@ from vpn_policy import HK
 
 
 def choose(clash, current, candidates, *, historical_score, bad_count, elapsed,
-           cooldown, threshold, probe_url, geo_factory=GeoProbe):
+           cooldown, threshold, probe_url, geo_factory=None):
     """Measure actual core nodes and return a short-lived switch proof or None."""
     if not current or HK.search(current) or not should_switch(historical_score, 100, bad_count, elapsed, cooldown, threshold):
         return None
@@ -14,7 +14,7 @@ def choose(clash, current, candidates, *, historical_score, bad_count, elapsed,
     current_id = live.get(current, {}).get('id')
     if not isinstance(current_id, str) or not current_id:
         return None
-    geo = geo_factory(clash)
+    geo = (geo_factory or GeoProbe)(clash)
     proof = None
     with geo:
         origin = geo.inspect(current, current_id)
