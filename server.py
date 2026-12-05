@@ -23,6 +23,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlencode, urlsplit
 from quality import quality_score, node_estimate, should_switch
 from wifi import WifiManager, WifiError
+from vpn_policy import HK
+from node_geo import COUNTRY_CODES, GeoProbe, GeoProbeError
+from automatic_vpn import choose as choose_automatic_node
 
 ROOT = Path(__file__).resolve().parent
 DEFAULTS = {"auto": False, "threshold": 1000, "interval": 15, "cooldown": 300,
@@ -107,7 +110,7 @@ class Clash:
             data = self.request("GET", "/proxies/" + quote(name, safe="") + "/delay?" +
                                 urlencode({"url": url, "timeout": 8000}), timeout=10)
             delay = data.get("delay")
-            if not isinstance(delay, (int, float)) or delay <= 0:
+            if type(delay) not in (int, float) or not math.isfinite(delay) or delay <= 0:
                 raise UserError("探测超时")
             return {"delay": delay, "checked_at": start, "error": None, "url": url}
         except (UserError, ValueError):
@@ -306,6 +309,11 @@ class Store:
             rows = self.db.execute("SELECT ts,kind,message FROM events ORDER BY id DESC LIMIT 20").fetchall()
         return [dict(zip(("ts", "kind", "message"), row)) for row in rows]
 
+    def latest_event_time(self, kind):
+        with self.lock:
+            row = self.db.execute('SELECT MAX(ts) FROM events WHERE kind=?', (kind,)).fetchone()
+        return row[0] or 0
+
 
 class Monitor:
     def __init__(self, store, clash=None):
@@ -325,12 +333,16 @@ class Monitor:
         self.error = None
         self.connected = False
         self.bad_count = 0
-        self.last_switch = 0
+        self.last_switch = self.store.latest_event_time('switch')
         self.last_scan = 0
         self.last_sample = None
         self.scan_state = {"running": False, "done": 0, "total": 0, "finished_at": None}
         self.generation = 0
         self.wifi = None
+        self.auto_running = False
+        self.auto_last_attempt = 0
+        self.auto_message = '等待节点评分'
+        self.auto_offset = 0
 
     def sync(self):
         proxies = self.clash.proxies()
@@ -362,7 +374,8 @@ class Monitor:
                     "nodes": list(self.nodes.values()), "groups": self.groups, "mode": self.mode,
                     "connected": self.connected, "error": self.error, "scan": self.scan_state,
                     "bad_count": self.bad_count, "last_switch": self.last_switch,
-                    "last_sample": self.last_sample, "identity": self.identity})
+                    "last_sample": self.last_sample, "identity": self.identity,
+                    "automatic": {"running": self.auto_running, "message": self.auto_message}})
         state["history"] = self.store.history(state["identity"]["id"]) if state["identity"] else []
         state["known_networks"] = self.store.networks()
         state["statistics"] = window_stats(state["history"], state["active"], state["settings"]["group"],
@@ -406,8 +419,6 @@ class Monitor:
         with self.action_lock:
             with self.lock:
                 cfg = {**self.cfg, **change}
-                if change.get('auto') is True:
-                    raise UserError('VPN 自动切换暂不可用：尚未接入可信节点出口地区。')
                 if type(cfg["auto"]) is not bool or type(cfg["wifi_auto"]) is not bool:
                     raise UserError("自动切换设置无效。")
                 for key, low, high in [("threshold", 100, 10000), ("interval", 10, 120), ("cooldown", 60, 1800),
@@ -417,7 +428,7 @@ class Monitor:
                         raise UserError(f"{key} 数值超出范围。")
                 if cfg["probe_url"] not in URLS:
                     raise UserError("检测地址无效。")
-                if not isinstance(cfg["group"], str) or cfg["group"] not in [g["name"] for g in self.groups]:
+                if not isinstance(cfg["group"], str) or ('group' in change and cfg["group"] not in [g["name"] for g in self.groups]):
                     raise UserError("请选择有效的节点组。")
                 changed_path = any(cfg[k] != self.cfg[k] for k in ("group", "probe_url"))
                 if changed_path and self.scan_state["running"]:
@@ -484,17 +495,18 @@ class Monitor:
         with self.lock:
             valid = [copy.deepcopy(n) for n in self.nodes.values() if n.get("delay") is not None
                      and n.get("checked_at") and time.time() - n["checked_at"] < 180
-                     and n.get("url") == self.cfg["probe_url"]]
+                     and n.get("url") == self.cfg["probe_url"] and not HK.search(n['name'])]
         return min(valid, key=lambda n: n["delay"]) if valid else None
 
-    def switch(self, name=None, automatic=False):
+    def switch(self, name=None, automatic=False, proof=None):
         with self.action_lock:
             if automatic:
                 with self.lock:
                     if not self.cfg['auto']:
                         return
-                raise UserError('VPN 自动切换暂不可用：尚未接入可信节点出口地区。')
-            self.sync()
+                if not isinstance(proof, dict) or proof.get('candidate') != name:
+                    raise UserError('缺少候选节点的地区核验结果。')
+            proxies = self.sync()
             with self.lock:
                 if self.mode == "direct":
                     raise UserError("Clash 当前为直连模式，节点切换不会生效；请在 Clash 中选择规则或全局模式。")
@@ -513,12 +525,44 @@ class Monitor:
                     raise UserError("节点不在当前可选择的节点组中。")
                 if name == current:
                     return {"changed": False, "message": "当前已经使用此节点。"}
+                if HK.search(name):
+                    raise UserError('不允许切换到香港节点。')
+                if automatic:
+                    checked = proof.get('checked_at')
+                    if (proof.get('current') != current or HK.search(name) or HK.search(current)
+                            or not isinstance(proof.get('region'), str) or proof['region'] not in COUNTRY_CODES or proof['region'] == 'HK'
+                            or type(checked) not in (int, float) or not 0 <= time.time() - checked <= 60):
+                        raise UserError('节点地区核验已过期或不适用。')
+                    candidate_score = proof.get('candidate_score')
+                    if not should_switch(self.current_vpn_score()['score'], candidate_score,
+                                         self.bad_count, time.time() - self.last_switch,
+                                         self.cfg['cooldown'], self.cfg['vpn_score_threshold']):
+                        raise UserError('当前节点质量已变化，请等待下一轮检测。')
+            manual_geo = None
+            if not automatic:
+                target_id = proxies.get(name, {}).get('id')
+                if not isinstance(target_id, str) or not target_id:
+                    raise UserError('无法确认节点配置，已停止切换。')
+                try:
+                    with GeoProbe(self.clash) as geo:
+                        manual_geo = geo.inspect(name, target_id)
+                except GeoProbeError as exc:
+                    raise UserError(str(exc)) from None
+                except Exception:
+                    raise UserError('节点地区核验暂不可用，已保留当前节点。') from None
             # Recheck immediately before changing the route; never trust a stale table entry.
             measured = self.clash.delay(name, url)
             with self.lock:
                 self.nodes[name].update(measured)
                 if measured["delay"] is None:
                     raise UserError("候选节点复测失败，已保留当前节点。")
+                if automatic:
+                    fresh_score = node_estimate(measured['delay'])['score']
+                    score = min(proof['candidate_score'], fresh_score)
+                    if not should_switch(self.current_vpn_score()['score'], score, self.bad_count,
+                                         time.time() - self.last_switch, self.cfg['cooldown'],
+                                         self.cfg['vpn_score_threshold']):
+                        raise UserError('候选节点复测后质量不足，已保留当前节点。')
             # Guard against a mode / selected-node change made in Clash while the probe was running.
             live = self.clash.proxies()
             live_mode = self.clash.request("GET", "/configs").get("mode")
@@ -528,6 +572,22 @@ class Monitor:
                     raise UserError("网络已变化，请等待重新检测后再切换节点。")
             if live_mode != self.mode or leaf_name(live, group) != current or name not in eligible_nodes(live, group):
                 raise UserError("Clash 出口已变化，请刷新后重试。")
+            if not automatic:
+                checked = manual_geo.get('checked_at')
+                region = manual_geo.get('region')
+                if (live.get(name, {}).get('id') != target_id or type(checked) not in (int, float)
+                        or not 0 <= time.time() - checked <= 60 or not isinstance(region, str)
+                        or region not in COUNTRY_CODES or region == 'HK'):
+                    raise UserError('节点地区或配置已变化，已停止切换。')
+            if automatic:
+                with self.lock:
+                    if not self.cfg['auto'] or self.cfg['group'] != group:
+                        raise UserError('自动切换设置已变化。')
+                    if not 0 <= time.time() - proof['checked_at'] <= 60:
+                        raise UserError('地区核验已过期，请等待下一轮检测。')
+                    if (live.get(current, {}).get('id') != proof.get('current_id')
+                            or live.get(name, {}).get('id') != proof.get('candidate_id')):
+                        raise UserError('节点配置已变化，已停止切换。')
             self.clash.request("PUT", "/proxies/" + quote(group, safe=""), {"name": name})
             verified = self.clash.proxies()
             if verified.get(group, {}).get("now") != name:
@@ -543,6 +603,88 @@ class Monitor:
         history = self.store.history(self.identity["id"] if self.identity else None)
         stats = window_stats(history, self.active, self.cfg["group"], self.cfg["probe_url"])
         return quality_score(stats["vpn"], "vpn")
+
+    def schedule_automatic(self):
+        with self.lock:
+            if not self.cfg['auto'] or not self.connected or self.bad_count < 2:
+                return
+            if (self.auto_running or self.scan_state['running'] or self.mode == 'direct'
+                    or time.time() - self.last_switch < self.cfg['cooldown']
+                    or time.time() - self.auto_last_attempt < 120):
+                return
+            if self.wifi and self.wifi.busy:
+                return
+            if (self.mode == 'global' and self.cfg['group'] != 'GLOBAL') or (self.mode == 'rule' and self.cfg['group'] == 'GLOBAL'):
+                self.auto_message = '当前模式与节点组不匹配'
+                return
+            now = time.time()
+            candidates = [copy.deepcopy(n) for n in self.nodes.values()
+                          if n['name'] != self.active and not HK.search(n['name'])
+                          and n.get('delay') is not None and n.get('checked_at')
+                          and now - n['checked_at'] < 180 and n.get('url') == self.cfg['probe_url']]
+            candidates.sort(key=lambda n: n['delay'])
+            if not candidates:
+                self.auto_message = '等待候选节点测速'
+                scan = now - self.last_scan >= 90
+            else:
+                scan = False
+                total = len(candidates)
+                start = self.auto_offset % total
+                candidates = (candidates[start:] + candidates[:start])[:4]
+                self.auto_offset = (start + len(candidates)) % total
+                self.auto_running = True
+                self.auto_last_attempt = now
+                self.auto_message = '正在核验候选节点地区和延迟'
+                generation, current = self.generation, self.active
+                group, url = self.cfg['group'], self.cfg['probe_url']
+                identity = self.identity['id'] if self.identity else None
+                threshold, cooldown = self.cfg['vpn_score_threshold'], self.cfg['cooldown']
+                count, elapsed = self.bad_count, now - self.last_switch
+        if scan:
+            self.start_scan()
+        elif candidates:
+            try:
+                threading.Thread(target=self._automatic_worker,
+                                 args=(generation, current, group, url, identity, candidates,
+                                       threshold, cooldown, count, elapsed), daemon=True).start()
+            except RuntimeError:
+                with self.lock:
+                    self.auto_running = False
+                    self.auto_message = '无法启动检测，稍后重试'
+
+    def _automatic_worker(self, generation, current, group, url, identity, candidates,
+                          threshold, cooldown, count, elapsed):
+        try:
+            score = self.current_vpn_score()['score']
+            proof = choose_automatic_node(self.clash, current, candidates,
+                                          historical_score=score, bad_count=count, elapsed=elapsed,
+                                          cooldown=cooldown, threshold=threshold, probe_url=url)
+            if not proof:
+                message = '暂无符合地区和质量条件的候选节点'
+            else:
+                with self.lock:
+                    current_identity = self.identity['id'] if self.identity else None
+                    valid = (self.cfg['auto'] and self.generation == generation
+                             and self.active == current and self.cfg['group'] == group
+                             and self.cfg['probe_url'] == url and current_identity == identity)
+                if not valid:
+                    message = '网络或设置已变化，已丢弃候选结果'
+                else:
+                    result = self.switch(proof['candidate'], automatic=True, proof=proof)
+                    message = result.get('message', '当前无需切换') if result else '自动切换已关闭'
+        except (UserError, GeoProbeError) as exc:
+            message = str(exc)
+        except Exception:
+            message = '地区或网络检测未完成，稍后重试'
+        finally:
+            with self.lock:
+                self.auto_running = False
+                self.auto_message = locals().get('message', '检测未完成')
+            try:
+                self.store.event('auto', self.auto_message)
+            except (OSError, sqlite3.Error):
+                pass
+            self.wake.set()
 
     def cycle(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -618,6 +760,7 @@ class Monitor:
             self.bad_count = self.bad_count + 1 if score is not None and score < self.cfg["vpn_score_threshold"] else 0
         if self.wifi:
             self.wifi.tick(sample)
+        self.schedule_automatic()
 
     def run(self):
         while not self.stop.is_set():

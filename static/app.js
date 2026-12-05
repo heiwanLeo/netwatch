@@ -46,7 +46,7 @@ function renderButtons() {
   $('scan').textContent = scanning ? `◎ 测速中 ${state.scan.done}/${state.scan.total}` : '◎ 测全部节点';
   $('fastest').disabled = !routeReady || busy.has('switch') || !state?.nodes.some(n => finite(n.delay) && fresh(n));
   $('fastest').textContent = busy.has('switch') ? '正在复测与切换…' : '↗ 切换到最快节点';
-  $('auto').disabled = !connected || busy.has('settings') || !state?.settings.auto;
+  $('auto').disabled = busy.has('settings') || (!connected && !state?.settings.auto);
   $('group').disabled = scanning || busy.has('settings');
   $('probe-url').disabled = scanning || busy.has('settings');
   document.querySelectorAll('.node-button').forEach(b => b.disabled = busy.has('switch') || !routeReady || b.dataset.node === state?.active);
@@ -84,9 +84,9 @@ function render() {
   const vpnFresh = fresh(active);
   status('vpn-status', routeProblem ? '请选择节点组' : active?.checked_at ? !vpnFresh ? '结果已过期' : !finite(active.delay) ? '探测超时' : s.quality?.vpn.score === null ? '学习中' : s.quality?.vpn.score < s.settings.vpn_score_threshold ? '评分偏低' : '连接可用' : '等待检测', routeProblem ? 'warn' : active?.checked_at ? !vpnFresh ? '' : !finite(active.delay) ? 'bad' : active.delay > s.settings.threshold ? 'warn' : 'good' : '');
   if (!busy.has('settings')) $('auto').checked = s.settings.auto;
-  $('auto-title').textContent = '自动选择暂不可用';
-  $('auto-description').textContent = '尚未接入可信的节点出口地区，暂时无法自动选择节点。你可以手动测速和选择。';
-  $('auto-note').textContent = s.settings.auto ? '原有自动设置已保留，当前不会自动切换；可关闭开关。' : '地区证据接入后可恢复自动选择';
+  $('auto-title').textContent = s.settings.auto ? '自动选择已开启' : '把选择交给自己';
+  $('auto-description').textContent = `节点评分连续两轮低于 ${s.settings.vpn_score_threshold} 分时，检测同地区候选；香港和地区未知的节点不会自动选用。`;
+  $('auto-note').textContent = s.settings.auto ? (s.automatic?.message || '等待节点评分') : '地区检测会向外部服务发送节点出口 IP';
   setInput('threshold', s.settings.vpn_score_threshold); setInput('interval', s.settings.interval); setInput('cooldown', s.settings.cooldown); setInput('probe-url', s.settings.probe_url);
   const options = s.groups.map(g => `<option value="${esc(g.name)}">${esc(g.name)} · ${g.count} 个节点</option>`).join('');
   if ($('group').innerHTML !== options && document.activeElement !== $('group')) $('group').innerHTML = options;

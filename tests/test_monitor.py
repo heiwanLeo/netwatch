@@ -18,7 +18,7 @@ class FakeClash:
     def __init__(self):
         self.mode = 'global'
         self.data = {'GLOBAL': {'type': 'Selector', 'now': 'slow', 'all': ['slow','fast','dead','剩余流量：100 GB','DIRECT']},
-                     'slow': {'type':'Vless'}, 'fast': {'type':'Vless'}, 'dead': {'type':'Vless'},
+                     'slow': {'type':'Vless', 'id':'slow-id'}, 'fast': {'type':'Vless', 'id':'fast-id'}, 'dead': {'type':'Vless', 'id':'dead-id'},
                      '剩余流量：100 GB': {'type':'Shadowsocks'}, 'DIRECT': {'type':'Direct'}}
         self.delays = {'fast':100, 'slow':1600, 'dead':None}
         self.writes = []
@@ -36,14 +36,24 @@ class FakeClash:
         return {'delay':self.delays[name], 'checked_at':time.time(), 'error':None, 'url':url}
 
 
+class FakeGeo:
+    def __init__(self, clash): pass
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def inspect(self, name, runtime_id): return {'region': 'JP', 'checked_at': time.time()}
+
+
 class MonitorTest(unittest.TestCase):
     def setUp(self):
+        self.geo_patch = patch('server.GeoProbe', FakeGeo)
+        self.geo_patch.start()
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name) / 'db.sqlite3')
         self.clash = FakeClash()
         self.monitor = Monitor(self.store, self.clash)
         self.monitor.sync()
     def tearDown(self):
+        self.geo_patch.stop()
         self.store.db.close()
         self.tmp.cleanup()
     def measure(self):
@@ -61,6 +71,16 @@ class MonitorTest(unittest.TestCase):
     def test_failed_candidate_never_changes_route(self):
         with self.assertRaises(UserError): self.monitor.switch('dead')
         self.assertEqual(self.clash.writes, [])
+    def test_manual_switch_rejects_hong_kong_and_unknown_regions(self):
+        for region in ('HK', 'ZZ', None):
+            class BlockedGeo:
+                def __init__(self, clash): pass
+                def __enter__(self): return self
+                def __exit__(self, *args): pass
+                def inspect(self, name, runtime_id): return {'region': region, 'checked_at': time.time()}
+            with self.subTest(region=region), patch('server.GeoProbe', BlockedGeo), self.assertRaises(UserError):
+                self.monitor.switch('fast')
+            self.assertEqual(self.clash.writes, [])
     def test_foreign_node_never_changes_route(self):
         with self.assertRaises(UserError): self.monitor.switch('injected')
         self.assertEqual(self.clash.writes, [])
@@ -80,9 +100,65 @@ class MonitorTest(unittest.TestCase):
         self.measure(); self.monitor.cfg['auto'] = True; self.monitor.bad_count = 3
         with self.assertRaises(UserError): self.monitor.switch('fast', automatic=True)
         self.assertEqual(self.clash.writes, [])
-    def test_auto_cannot_be_enabled_without_trusted_region(self):
-        with self.assertRaises(UserError): self.monitor.update_settings({'auto': True})
+    def test_auto_can_be_enabled_but_requires_verified_proof(self):
+        self.monitor.update_settings({'auto': True})
+        self.assertTrue(self.monitor.cfg['auto'])
+        with self.assertRaises(UserError): self.monitor.switch('fast', automatic=True)
+        self.assertEqual(self.clash.writes, [])
+    def test_automatic_can_be_disabled_without_clash_groups(self):
+        self.monitor.cfg['auto'] = True
+        self.monitor.groups = []
+        self.monitor.update_settings({'auto': False})
         self.assertFalse(self.monitor.cfg['auto'])
+    def test_automatic_switch_requires_current_ids_and_non_hong_kong_region(self):
+        self.clash.data['slow']['id'] = 'slow-id'
+        self.clash.data['fast']['id'] = 'fast-id'
+        self.monitor.sync(); self.measure()
+        self.monitor.cfg['auto'] = True
+        self.monitor.bad_count = 2
+        proof = {'current': 'slow', 'current_id': 'slow-id', 'candidate': 'fast',
+                 'candidate_id': 'fast-id', 'region': 'JP', 'candidate_score': 95,
+                 'checked_at': time.time()}
+        for update in ({'region': 'HK'}, {'region': 'ZZ'}, {'candidate_id': 'old-id'}, {'checked_at': time.time() - 61}):
+            with self.subTest(update=update), self.assertRaises(UserError):
+                self.monitor.switch('fast', automatic=True, proof={**proof, **update})
+            self.assertEqual(self.clash.writes, [])
+        self.assertTrue(self.monitor.switch('fast', automatic=True, proof=proof)['changed'])
+        self.assertEqual(self.clash.writes, ['fast'])
+    def test_scheduler_can_apply_a_verified_proposal(self):
+        self.clash.data['slow']['id'] = 'slow-id'
+        self.clash.data['fast']['id'] = 'fast-id'
+        self.monitor.sync(); self.measure()
+        self.monitor.cfg['auto'] = True
+        self.monitor.bad_count = 2
+        proof = {'current': 'slow', 'current_id': 'slow-id', 'candidate': 'fast',
+                 'candidate_id': 'fast-id', 'region': 'JP', 'candidate_score': 95,
+                 'checked_at': time.time()}
+        with patch('server.choose_automatic_node', return_value=proof):
+            self.monitor.schedule_automatic()
+            deadline = time.time() + 2
+            while self.monitor.auto_running and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(self.clash.writes, ['fast'])
+        self.assertFalse(self.monitor.auto_running)
+
+    def test_disabling_automatic_during_probe_prevents_switch(self):
+        self.clash.data['slow']['id'] = 'slow-id'
+        self.clash.data['fast']['id'] = 'fast-id'
+        self.monitor.sync(); self.measure()
+        self.monitor.cfg['auto'] = True
+        self.monitor.bad_count = 2
+        def chooser(*args, **kwargs):
+            self.monitor.cfg['auto'] = False
+            return {'current': 'slow', 'current_id': 'slow-id', 'candidate': 'fast',
+                    'candidate_id': 'fast-id', 'region': 'JP', 'candidate_score': 95,
+                    'checked_at': time.time()}
+        with patch('server.choose_automatic_node', side_effect=chooser):
+            self.monitor.schedule_automatic()
+            deadline = time.time() + 2
+            while self.monitor.auto_running and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(self.clash.writes, [])
     def test_external_node_change_resets_failure_counter(self):
         self.monitor.bad_count = 4
         self.clash.data['GLOBAL']['now'] = 'fast'
@@ -232,7 +308,8 @@ class HTTPTest(unittest.TestCase):
         self.assertEqual(self.monitor.clash.writes,[])
     def test_authenticated_switch_and_invalid_host(self):
         _,state=self.request('GET','/api/state')
-        status,result=self.request('POST','/api/switch',{'name':'fast'},{'X-Netwatch-Token':state['token']})
+        with patch('server.GeoProbe', FakeGeo):
+            status,result=self.request('POST','/api/switch',{'name':'fast'},{'X-Netwatch-Token':state['token']})
         self.assertEqual(status,200);self.assertTrue(result['changed'])
         status,_=self.request('GET','/api/state',headers={'Host':'untrusted.test'})
         self.assertEqual(status,403)
