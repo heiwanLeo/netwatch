@@ -30,6 +30,18 @@ class ExitRegionTest(unittest.TestCase):
         with patch.object(exit_region, 'observe_one', side_effect=OSError('offline')):
             self.assertEqual(exit_region.observe(FakeClash())['status'], 'unavailable')
 
+    def test_candidate_must_be_the_actual_exit_and_hong_kong_is_excluded(self):
+        records = [{'node': 'other', 'region': 'JP', 'source': 'cloudflare'},
+                   {'node': 'other', 'region': 'JP', 'source': 'ipwhois'}]
+        with patch.object(exit_region, 'observe_one', side_effect=records) as probe:
+            result = exit_region.observe(FakeClash(), proxy_port=9000, expected_node='candidate')
+            self.assertEqual(result['status'], 'node_mismatch')
+            self.assertEqual(probe.call_args_list[0].args[1], 9000)
+        records = [{'node': 'candidate', 'region': 'HK', 'source': source}
+                   for source in ('cloudflare', 'ipwhois')]
+        with patch.object(exit_region, 'observe_one', side_effect=records):
+            self.assertEqual(exit_region.observe(FakeClash(), expected_node='candidate')['status'], 'excluded')
+
 
 if __name__ == '__main__':
     unittest.main()

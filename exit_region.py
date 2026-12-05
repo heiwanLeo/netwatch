@@ -3,6 +3,7 @@
 
 This is a read-only check of active routes, not a candidate-node verifier.
 """
+import argparse
 import http.client
 import json
 import re
@@ -46,10 +47,10 @@ def observe_one(clash, port, source, host, path):
         conn.close()
 
 
-def observe(clash=None):
+def observe(clash=None, *, proxy_port=None, expected_node=None):
     clash = clash or Clash()
     config = clash.request('GET', '/configs')
-    port = config.get('mixed-port') or config.get('port')
+    port = proxy_port if proxy_port is not None else config.get('mixed-port') or config.get('port')
     if type(port) is not int or not 1 <= port <= 65535:
         return {'status': 'unavailable', 'reason': 'local_proxy_unavailable'}
     observations = []
@@ -60,13 +61,21 @@ def observe(clash=None):
             return {'status': 'unavailable', 'reason': 'source_or_route_unavailable'}
     if len({x['node'] for x in observations}) != 1 or len({x['region'] for x in observations}) != 1:
         return {'status': 'conflict', 'observations': observations}
+    if expected_node is not None and observations[0]['node'] != expected_node:
+        return {'status': 'node_mismatch', 'observations': observations}
+    if observations[0]['region'] == 'HK':
+        return {'status': 'excluded', 'reason': 'hong_kong', 'observations': observations}
     return {'status': 'observed', 'node': observations[0]['node'],
             'region': observations[0]['region'], 'sources': [x['source'] for x in observations]}
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='核验代理请求的实际出口地区')
+    parser.add_argument('--proxy-port', type=int, help='当前 Mihomo 实例的本机 HTTP 或混合代理端口')
+    parser.add_argument('--expected-node', help='必须与连接记录中的实际节点名称一致')
+    args = parser.parse_args()
     try:
-        result = observe()
+        result = observe(proxy_port=args.proxy_port, expected_node=args.expected_node)
     except Exception:
         result = {'status': 'unavailable', 'reason': 'clash_unavailable'}
     print(json.dumps(result, ensure_ascii=False))
