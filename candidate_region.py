@@ -5,6 +5,7 @@ The observation does not verify that the running system core uses identical
 node configuration, and must not be used alone to authorize a switch.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,22 +28,29 @@ def load_profile(root):
         import yaml
     except ImportError as exc:
         raise RuntimeError('需要安装 PyYAML 才能读取 Clash 配置') from exc
-    profile_data = yaml.safe_load((root / 'profiles.yaml').read_bytes())
-    entries = profile_data.get('items', [])
-    selected = next((item for item in entries if item.get('uid') == profile_data.get('current')), None)
-    if not selected or not isinstance(selected.get('file'), str):
-        raise RuntimeError('无法识别当前订阅配置')
-    directory = (root / 'profiles').resolve()
-    path = (directory / selected['file']).resolve()
-    if path.parent != directory or not path.is_file():
-        raise RuntimeError('订阅配置路径不可用')
-    profile = yaml.safe_load(path.read_bytes())
+    generated = root / 'clash-verge.yaml'
+    if generated.exists():
+        if generated.resolve().parent != root.resolve():
+            raise RuntimeError('运行配置路径不可用')
+        raw = generated.read_bytes()
+    else:
+        profile_data = yaml.safe_load((root / 'profiles.yaml').read_bytes())
+        entries = profile_data.get('items', [])
+        selected = next((item for item in entries if item.get('uid') == profile_data.get('current')), None)
+        if not selected or not isinstance(selected.get('file'), str):
+            raise RuntimeError('无法识别当前订阅配置')
+        directory = (root / 'profiles').resolve()
+        path = (directory / selected['file']).resolve()
+        if path.parent != directory or not path.is_file():
+            raise RuntimeError('订阅配置路径不可用')
+        raw = path.read_bytes()
+    profile = yaml.safe_load(raw)
     if not isinstance(profile, dict) or profile.get('proxy-providers'):
         raise RuntimeError('此配置包含节点提供者，暂不支持隔离检测')
     proxies = profile.get('proxies')
     if not isinstance(proxies, list) or not proxies:
         raise RuntimeError('订阅配置中没有可检测的节点')
-    return yaml, proxies
+    return yaml, proxies, hashlib.sha256(raw).digest()
 
 
 def observe_candidate(name, *, root=APP_ROOT, binary=CORE):
@@ -54,7 +62,7 @@ def observe_candidate(name, *, root=APP_ROOT, binary=CORE):
     live_id = live[name].get('id')
     if not isinstance(live_id, str) or not live_id:
         return {'status': 'unavailable', 'reason': 'runtime_node_id_unavailable'}
-    yaml, proxies = load_profile(root)
+    yaml, proxies, config_digest = load_profile(root)
     matches = [p for p in proxies if isinstance(p, dict) and p.get('name') == name]
     if len(matches) != 1 or any(isinstance(p, dict) and p.get('name') == 'NETWATCH-PROBE' for p in proxies):
         return {'status': 'unavailable', 'reason': 'profile_node_missing_or_ambiguous'}
@@ -95,9 +103,9 @@ def observe_candidate(name, *, root=APP_ROOT, binary=CORE):
                 return {'status': 'unavailable', 'reason': 'node_type_mismatch'}
             result = observe(controller, proxy_port=port, expected_node=name)
             live_after = Clash().proxies()
-            _, latest_proxies = load_profile(root)
+            _, latest_proxies, latest_digest = load_profile(root)
             latest = [p for p in latest_proxies if isinstance(p, dict) and p.get('name') == name]
-            if (live_after.get(name, {}).get('id') != live_id or len(latest) != 1
+            if (live_after.get(name, {}).get('id') != live_id or latest_digest != config_digest or len(latest) != 1
                     or latest[0] != matches[0]):
                 return {'status': 'unavailable', 'reason': 'node_changed_during_probe'}
             # A same-name/type match does not authenticate the protected runtime config.
