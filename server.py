@@ -406,6 +406,8 @@ class Monitor:
         with self.action_lock:
             with self.lock:
                 cfg = {**self.cfg, **change}
+                if change.get('auto') is True:
+                    raise UserError('VPN 自动切换暂不可用：尚未接入可信节点出口地区。')
                 if type(cfg["auto"]) is not bool or type(cfg["wifi_auto"]) is not bool:
                     raise UserError("自动切换设置无效。")
                 for key, low, high in [("threshold", 100, 10000), ("interval", 10, 120), ("cooldown", 60, 1800),
@@ -487,10 +489,13 @@ class Monitor:
 
     def switch(self, name=None, automatic=False):
         with self.action_lock:
+            if automatic:
+                with self.lock:
+                    if not self.cfg['auto']:
+                        return
+                raise UserError('VPN 自动切换暂不可用：尚未接入可信节点出口地区。')
             self.sync()
             with self.lock:
-                if automatic and not self.cfg["auto"]:
-                    return
                 if self.mode == "direct":
                     raise UserError("Clash 当前为直连模式，节点切换不会生效；请在 Clash 中选择规则或全局模式。")
                 group, url, current = self.cfg["group"], self.cfg["probe_url"], self.active
@@ -514,12 +519,6 @@ class Monitor:
                 self.nodes[name].update(measured)
                 if measured["delay"] is None:
                     raise UserError("候选节点复测失败，已保留当前节点。")
-                if automatic:
-                    current_score = self.current_vpn_score()["score"]
-                    candidate_score = node_estimate(measured["delay"])["score"]
-                    if not should_switch(current_score,candidate_score,self.bad_count,
-                                         time.time()-self.last_switch,self.cfg['cooldown'],self.cfg['vpn_score_threshold']):
-                        return
             # Guard against a mode / selected-node change made in Clash while the probe was running.
             live = self.clash.proxies()
             live_mode = self.clash.request("GET", "/configs").get("mode")
@@ -617,17 +616,8 @@ class Monitor:
         score = self.current_vpn_score()["score"]
         with self.lock:
             self.bad_count = self.bad_count + 1 if score is not None and score < self.cfg["vpn_score_threshold"] else 0
-            auto = self.cfg["auto"] and self.connected and self.bad_count >= 2 and self.mode != "direct"
         if self.wifi:
             self.wifi.tick(sample)
-            auto = auto and not self.wifi.busy
-        if auto:
-            candidate = self.best()
-            if not candidate or candidate["name"] == self.active:
-                if time.time() - self.last_scan > 90:
-                    self.start_scan()
-            else:
-                self.switch(candidate["name"], automatic=True)
 
     def run(self):
         while not self.stop.is_set():

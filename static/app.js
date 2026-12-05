@@ -46,7 +46,7 @@ function renderButtons() {
   $('scan').textContent = scanning ? `◎ 测速中 ${state.scan.done}/${state.scan.total}` : '◎ 测全部节点';
   $('fastest').disabled = !routeReady || busy.has('switch') || !state?.nodes.some(n => finite(n.delay) && fresh(n));
   $('fastest').textContent = busy.has('switch') ? '正在复测与切换…' : '↗ 切换到最快节点';
-  $('auto').disabled = !connected || busy.has('settings');
+  $('auto').disabled = !connected || busy.has('settings') || !state?.settings.auto;
   $('group').disabled = scanning || busy.has('settings');
   $('probe-url').disabled = scanning || busy.has('settings');
   document.querySelectorAll('.node-button').forEach(b => b.disabled = busy.has('switch') || !routeReady || b.dataset.node === state?.active);
@@ -84,10 +84,9 @@ function render() {
   const vpnFresh = fresh(active);
   status('vpn-status', routeProblem ? '请选择节点组' : active?.checked_at ? !vpnFresh ? '结果已过期' : !finite(active.delay) ? '探测超时' : s.quality?.vpn.score === null ? '学习中' : s.quality?.vpn.score < s.settings.vpn_score_threshold ? '评分偏低' : '连接可用' : '等待检测', routeProblem ? 'warn' : active?.checked_at ? !vpnFresh ? '' : !finite(active.delay) ? 'bad' : active.delay > s.settings.threshold ? 'warn' : 'good' : '');
   if (!busy.has('settings')) $('auto').checked = s.settings.auto;
-  $('auto-title').textContent = s.settings.auto ? '慢了，就换一条路。' : '把选择交给自己';
-  $('auto-description').textContent = s.settings.auto ? `当前节点评分连续两轮低于 ${s.settings.vpn_score_threshold} 分时，寻找更好的节点；切换至少间隔 ${s.settings.cooldown} 秒。` : '按成功率、均值、波动与 P95 综合评分。低于你设定的分数时寻找更好的节点。';
-  const remaining = Math.max(0, Math.ceil(s.settings.cooldown - (Date.now()/1000 - s.last_switch)));
-  $('auto-note').textContent = s.settings.auto && remaining ? `切换冷却中，还剩 ${remaining} 秒` : '候选节点复测通过才会切换';
+  $('auto-title').textContent = '自动选择暂不可用';
+  $('auto-description').textContent = '尚未接入可信的节点出口地区，暂时无法自动选择节点。你可以手动测速和选择。';
+  $('auto-note').textContent = s.settings.auto ? '原有自动设置已保留，当前不会自动切换；可关闭开关。' : '地区证据接入后可恢复自动选择';
   setInput('threshold', s.settings.vpn_score_threshold); setInput('interval', s.settings.interval); setInput('cooldown', s.settings.cooldown); setInput('probe-url', s.settings.probe_url);
   const options = s.groups.map(g => `<option value="${esc(g.name)}">${esc(g.name)} · ${g.count} 个节点</option>`).join('');
   if ($('group').innerHTML !== options && document.activeElement !== $('group')) $('group').innerHTML = options;

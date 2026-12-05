@@ -76,25 +76,20 @@ class MonitorTest(unittest.TestCase):
         self.clash.change_mode_on_probe = True
         with self.assertRaises(UserError): self.monitor.switch('fast')
         self.assertEqual(self.clash.writes, [])
-    def test_auto_requires_two_bad_samples(self):
-        self.measure(); self.monitor.cfg['auto'] = True; self.monitor.bad_count = 1
-        self.monitor.switch('fast', automatic=True)
-        self.assertEqual(self.clash.writes, [])
-        self.monitor.bad_count = 2
-        self.monitor.switch('fast', automatic=True)
-        self.assertEqual(self.clash.writes, ['fast'])
-    def test_cooldown_blocks_auto_switch(self):
+    def test_auto_switch_is_blocked_without_trusted_region(self):
         self.measure(); self.monitor.cfg['auto'] = True; self.monitor.bad_count = 3
-        self.monitor.last_switch = time.time()
-        self.monitor.switch('fast', automatic=True)
+        with self.assertRaises(UserError): self.monitor.switch('fast', automatic=True)
         self.assertEqual(self.clash.writes, [])
+    def test_auto_cannot_be_enabled_without_trusted_region(self):
+        with self.assertRaises(UserError): self.monitor.update_settings({'auto': True})
+        self.assertFalse(self.monitor.cfg['auto'])
     def test_external_node_change_resets_failure_counter(self):
         self.monitor.bad_count = 4
         self.clash.data['GLOBAL']['now'] = 'fast'
         self.monitor.sync()
         self.assertEqual(self.monitor.bad_count, 0)
     def test_settings_persist_and_invalid_values_rejected(self):
-        self.monitor.update_settings({'threshold':900, 'auto':True})
+        self.monitor.update_settings({'threshold':900})
         self.assertEqual(self.store.settings()['threshold'],900)
         with self.assertRaises(UserError): self.monitor.update_settings({'interval':0})
         with self.assertRaises(UserError): self.monitor.update_settings({'auto':'true'})
